@@ -27,7 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+      url: ${{ steps.deploy1.outputs.page_url || steps.deploy2.outputs.page_url || steps.deploy3.outputs.page_url }}
     steps:
       - uses: actions/checkout@v5
 
@@ -42,5 +42,31 @@ jobs:
         with:
           path: site
 
-      - id: deploy
+      # 방금 올린 파일을 배포 단계가 가끔 못 찾습니다
+      # ("No artifacts named github-pages"). 잠깐 기다렸다가 최대 3번 시도합니다.
+      - name: Wait for artifact
+        run: sleep 15
+
+      - name: Deploy (1st try)
+        id: deploy1
+        continue-on-error: true
+        uses: actions/deploy-pages@v5
+
+      - name: Wait before 2nd try
+        if: steps.deploy1.outcome == 'failure'
+        run: sleep 45
+
+      - name: Deploy (2nd try)
+        id: deploy2
+        if: steps.deploy1.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/deploy-pages@v5
+
+      - name: Wait before 3rd try
+        if: steps.deploy2.outcome == 'failure'
+        run: sleep 120
+
+      - name: Deploy (3rd try)
+        id: deploy3
+        if: steps.deploy2.outcome == 'failure'
         uses: actions/deploy-pages@v5
