@@ -20,6 +20,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 
+import signals
 from config import SITE_URL, ADSENSE_CLIENT, CONTACT_URL
 from indicators import sma, rsi, macd, last_cross, pct
 from tickers import US_INDEXES, US_TICKERS, KR_INDEXES, KR_TICKERS
@@ -356,10 +357,11 @@ def chart_svg(s):
 # ---------------------------------------------------------------- HTML
 
 
-def page(mk, title, desc, body, depth, path):
-    t = T[mk] if mk else T["us"]
+def page(mk, title, desc, body, depth, path, lang_mk="us", cls=""):
+    # 시장이 없는 페이지(홈, 안내)는 lang_mk로 언어를 고릅니다.
+    t = T[mk or lang_mk]
     up = "../" * depth
-    lang = t["lang"] if mk else "en"
+    lang = t["lang"]
     PAGES.append(path)
     canonical = f"{SITE_URL}/{path}".replace("/index.html", "/")
     adsense = (
@@ -380,10 +382,11 @@ def page(mk, title, desc, body, depth, path):
 <link rel="stylesheet" href="{up}style.css">
 {adsense}
 </head>
-<body class="mk-{mk or 'home'}">
+<body class="mk-{mk or lang_mk} {cls}">
 <header class="top">
-  <a class="logo" href="{up}index.html">📈 {SITE_NAME}</a>
+  <a class="logo" href="{up}index.html"><i></i>{SITE_NAME}</a>
   <nav>
+    <a href="{up}index.html" class="{'on' if cls=='home' else ''}">오늘의 포착</a>
     <a href="{up}us/index.html" class="{'on' if mk=='us' else ''}">US Stocks</a>
     <a href="{up}kr/index.html" class="{'on' if mk=='kr' else ''}">국내주식</a>
   </nav>
@@ -397,6 +400,10 @@ def page(mk, title, desc, body, depth, path):
   <p class="mute">© {datetime.now().year} {SITE_NAME}</p>
 </footer>
 <script>
+document.querySelectorAll('.tabs button').forEach(b => b.addEventListener('click', () => {{
+  document.querySelectorAll('.tabs button').forEach(x => x.setAttribute('aria-pressed', x === b));
+  document.querySelectorAll('[data-mk]').forEach(x => x.hidden = x.dataset.mk !== b.dataset.show);
+}}));
 document.querySelectorAll('table.sortable th').forEach((th, idx) => {{
   th.addEventListener('click', () => {{
     const tb = th.closest('table').tBodies[0];
@@ -547,18 +554,123 @@ def stock_page(mk, s, lists):
     return page(mk, title, desc, body, 1, f"{mk}/{s['slug']}.html")
 
 
-def home_page(us_date, kr_date):
+def spark_svg(closes):
+    """포착 카드용 작은 주가선 (최근 60거래일)."""
+    v = closes[-60:]
+    lo, hi = min(v), max(v)
+    span = (hi - lo) or 1
+    pts = " ".join(f"{i * 240 / (len(v) - 1):.1f},{50 - 44 * (x - lo) / span:.1f}" for i, x in enumerate(v))
+    return (f'<svg class="spark" viewBox="0 0 240 56" preserveAspectRatio="none" aria-hidden="true">'
+            f'<polygon points="0,56 {pts} 240,56"/><polyline points="{pts}"/></svg>')
+
+
+def pick_card(rank, k, m):
+    mk, s = m["mk"], m["by_slug"][k["slug"]]
+    main_nm, sub_nm = (s["slug"], s["name"]) if mk == "us" else (s["name"], s["slug"])
+    chips = "".join(f"<li>{esc(w)}</li>" for w in k["why"])
+    return f"""<a class="pickcard" href="{mk}/{esc(s['slug'])}.html">
+  <div class="pc-top"><span class="rank">{rank}</span><div class="pc-name"><b>{esc(main_nm)}</b><small>{esc(sub_nm)}</small></div>
+  <div class="pc-score" title="포착 점수 (100점 만점)"><b>{k['score']}</b><small>점</small></div></div>
+  {spark_svg(s['series']['close'])}
+  <div class="pc-price"><b>{fmt_price(s['price'], mk)}</b>{fmt_pct(s['chg1d'])}</div>
+  <ul class="chips">{chips}</ul>
+</a>"""
+
+
+def proof_block(m):
+    """과거 검증 결과. 좋든 나쁘든 계산된 그대로 보여줍니다."""
+    cards = []
+    for h, label in ((5, "5거래일 뒤"), (20, "20거래일 뒤")):
+        st = m["sig"]["stats"].get(h)
+        if not st:
+            continue
+        diff = st["avg"] - st["base"]
+        verdict = "전체 평균보다 높았습니다" if diff > 0.05 else "전체 평균보다 낮았습니다" if diff < -0.05 else "전체 평균과 비슷했습니다"
+        cards.append(f"""<div class="proof">
+  <h3>{label}</h3>
+  <dl><div><dt>포착 종목 평균</dt><dd>{fmt_pct(st['avg'])}</dd></div>
+  <div><dt>전체 종목 평균</dt><dd>{fmt_pct(st['base'])}</dd></div>
+  <div><dt>오른 비율</dt><dd>{st['win']:.0f}%</dd></div></dl>
+  <p>{verdict} <b>({diff:+.2f}%p)</b></p>
+  <small>{st['from']} ~ {st['to']} · 포착 {st['n']:,}건</small>
+</div>""")
+    return f'<div class="proofs">{"".join(cards)}</div>'
+
+
+def past_table(m):
+    mk, rows = m["mk"], []
+    for k in m["sig"]["past"]:
+        s = m["by_slug"][k["slug"]]
+        nm = s["slug"] if mk == "us" else s["name"]
+        rows.append(f'<tr><td><a href="{mk}/{esc(s["slug"])}.html"><b>{esc(nm)}</b></a></td>'
+                    f'<td class="r">{k["score"]}점</td><td class="r">{fmt_price(k["entry"], mk)}</td>'
+                    f'<td class="r">{fmt_price(k["now"], mk)}</td><td class="r">{fmt_pct(k["ret"])}</td></tr>')
+    if not rows:
+        return '<p class="mute">5거래일 전에는 포착된 종목이 없었습니다.</p>'
+    return ('<div class="tablewrap"><table class="full"><thead><tr><th>종목</th><th class="r">점수</th><th class="r">포착일 종가</th>'
+            f'<th class="r">최근 가격</th><th class="r">수익률</th></tr></thead><tbody>{"".join(rows)}</tbody></table></div>')
+
+
+def home_page(kr, us):
+    markets = (kr, us)
+    total = sum(len(m["by_slug"]) for m in markets)
+    quotes = "".join(
+        f'<div><span>{esc(nm)}</span><b>{i["price"]:,.2f}</b>{fmt_pct(i["chg1d"])}</div>'
+        for m in markets for nm, i in m["indexes"]
+    )
+
+    def both(render):
+        return "".join(f'<div data-mk="{m["mk"]}"{" hidden" if m is us else ""}>{render(m)}</div>' for m in markets)
+
+    def picks(m):
+        cards = "".join(pick_card(n, k, m) for n, k in enumerate(m["sig"]["picks"], 1))
+        grid = f'<div class="picks">{cards}</div>' if cards else \
+            f'<p class="empty">오늘은 {signals.MIN_SCORE}점을 넘은 종목이 없습니다. 신호가 없는 날도 있습니다.</p>'
+        return (f'<p class="asof">{m["sig"]["day"]} 가격 기준 · {len(m["by_slug"])}개 종목 중 {len(m["sig"]["picks"])}개</p>{grid}'
+                f'<p class="more"><a href="{m["mk"]}/index.html">{"국내주식" if m["mk"] == "kr" else "미국주식"} 전체 보기 →</a></p>')
+
     body = f"""
-<div class="hero center">
-  <h1>Daily stock signals, made simple</h1>
-  <p class="mute">RSI, MACD and trend screens updated after every market close.</p>
-</div>
-<div class="grid two">
-  <a class="card pick" href="us/index.html"><h2>🇺🇸 US Stocks</h2><p class="mute">Oversold, MACD crossovers, momentum leaders</p><p class="small">As of {us_date}</p></a>
-  <a class="card pick" href="kr/index.html"><h2>🇰🇷 국내주식</h2><p class="mute">과매도, 골든크로스, 상승 추세 종목</p><p class="small">{kr_date} 기준</p></a>
+<section class="banner"><div class="wrap">
+  <div>
+    <h1>오늘 신호가 겹친 종목만<br>자동으로 포착합니다</h1>
+    <p>한국과 미국 {total}개 종목의 추세, MACD, RSI, 거래량을 매일 계산합니다. 여러 신호가 한꺼번에 나타난 종목을 골라 이유와 함께 보여드립니다.</p>
+    <div class="cta"><a class="btn" href="#picks">오늘의 포착 종목</a><a class="btn ghost" href="#proof">과거 검증 결과</a></div>
+  </div>
+  <div class="quotes">{quotes}</div>
+</div></section>
+<div class="wrap">
+<section id="picks">
+  <div class="sechead"><h2>오늘의 포착 종목</h2>
+  <div class="tabs"><button type="button" data-show="kr" aria-pressed="true">국내</button><button type="button" data-show="us" aria-pressed="false">미국</button></div></div>
+  {both(picks)}
+  <p class="note">포착 점수는 상승 신호가 얼마나 겹쳤는지를 나타내며, 오를 확률이 아닙니다. 매수 추천도 아닙니다.</p>
+</section>
+{ad_slot("kr")}
+<section id="proof">
+  <div class="sechead"><h2>이 규칙, 과거에는 어땠을까?</h2></div>
+  <p class="lead">같은 규칙을 지난 거래일마다 적용해, 포착일 종가에 샀다고 가정한 결과입니다. 좋은 결과만 고르지 않고 그대로 공개합니다.</p>
+  {both(proof_block)}
+  <p class="note">실제 거래 기록이 아니라 과거 데이터로 계산한 시뮬레이션이며, 수수료와 세금은 빠져 있습니다. 현재 추적 중인 종목만으로 계산해 실제와 차이가 날 수 있습니다.</p>
+</section>
+<section>
+  <div class="sechead"><h2>5거래일 전 포착 종목의 지금</h2></div>
+  {both(lambda m: f'<p class="asof">{m["sig"]["past_day"]} 포착</p>' + past_table(m))}
+</section>
+<section>
+  <div class="sechead"><h2>점수는 이렇게 계산합니다</h2></div>
+  <div class="rules">
+    <div><b>30점</b><h3>추세</h3><p>주가가 20일선 위에 있고, 20일선이 50일선 위에 있을 때</p></div>
+    <div><b>30점</b><h3>MACD</h3><p>최근 5거래일 안에 골든크로스가 나왔을 때</p></div>
+    <div><b>20점</b><h3>RSI</h3><p>과열되지 않은 50~65 구간에 있을 때</p></div>
+    <div><b>20점</b><h3>거래량</h3><p>오른 날 거래량이 20일 평균의 1.5배 이상일 때</p></div>
+  </div>
+  <p class="note">조건을 일부만 채우면 절반을 줍니다. {signals.MIN_SCORE}점 이상인 종목을 시장별로 최대 {signals.TOP_N}개까지 보여줍니다.</p>
+</section>
 </div>
 """
-    return page(None, f"{SITE_NAME}: Daily Stock Signals", "Daily RSI and MACD stock signals for US and Korean markets.", body, 0, "index.html")
+    return page(None, f"오늘의 포착 종목 | {SITE_NAME}",
+                f"국내·미국 {total}개 종목에서 추세, MACD, RSI, 거래량 신호가 겹친 종목을 매일 자동으로 포착하고 과거 검증 결과까지 공개합니다.",
+                body, 0, "index.html", lang_mk="kr", cls="home")
 
 
 # ---------------------------------------------------------------- 안내 페이지 (애드센스 심사에 필요)
@@ -577,6 +689,9 @@ organize the results into simple screens.</p>
       compared with its 9-day signal line. A crossover above the signal line is listed as a bullish crossover.</li>
   <li><b>Trend</b>: A stock is labeled as in an uptrend when its price is above its 20-day moving average,
       which is above its 50-day moving average, and the reverse for a downtrend.</li>
+  <li><b>Signal score (0-100)</b>: A fixed rule that adds points for trend (30), a recent MACD bullish crossover (30),
+      RSI between 50 and 65 (20) and above-average volume on an up day (20). It measures how many signals overlap.
+      It is not a probability of gains. The home page shows how the same rule performed on past data, including when it did worse than average.</li>
 </ul>
 <h2>Important</h2>
 <p>All content is for informational and educational purposes only and is not financial advice.
@@ -654,12 +769,13 @@ def build_market(mk, ticker_list, index_list):
     names = {x[0]: x[1] for x in ticker_list if not isinstance(x, str)}
     data = fetch_all(syms + [s for s, _ in index_list])
 
-    stocks = []
+    stocks, raw = [], {}
     for sym in syms:
         d = data.get(sym)
         if d:
             slug = sym if mk == "us" else sym.split(".")[0]
             stocks.append(analyze(d, slug, names.get(sym)))
+            raw[slug] = d
     indexes = [(nm, analyze(data[s], s)) for s, nm in index_list if data.get(s)]
     lists = build_lists(stocks)
 
@@ -670,13 +786,13 @@ def build_market(mk, ticker_list, index_list):
     for s in stocks:
         write(os.path.join(out, f"{s['slug']}.html"), stock_page(mk, s, lists))
     print(f"[{mk}] {len(stocks)}개 종목 페이지 생성")
-    return max(s["date"] for s in stocks)
+    return {"mk": mk, "by_slug": {s["slug"]: s for s in stocks}, "indexes": indexes, "sig": signals.run(raw)}
 
 
 def main():
-    us_date = build_market("us", US_TICKERS, US_INDEXES)
-    kr_date = build_market("kr", KR_TICKERS, KR_INDEXES)
-    write(os.path.join(OUT, "index.html"), home_page(us_date, kr_date))
+    us = build_market("us", US_TICKERS, US_INDEXES)
+    kr = build_market("kr", KR_TICKERS, KR_INDEXES)
+    write(os.path.join(OUT, "index.html"), home_page(kr, us))
     static_pages()
     seo_files()
     shutil.copy(os.path.join(ROOT, "style.css"), os.path.join(OUT, "style.css"))
