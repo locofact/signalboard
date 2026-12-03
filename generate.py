@@ -20,7 +20,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 
-import signals
+import setups
 from config import SITE_URL, ADSENSE_CLIENT, CONTACT_URL
 from indicators import sma, rsi, macd, last_cross, pct
 from tickers import US_INDEXES, US_TICKERS, KR_INDEXES, KR_TICKERS
@@ -64,6 +64,13 @@ def fetch(symbol):
         ]
         if len(rows) < 60:
             return None
+        # 트레이딩 기법 감지용 시가·고가·저가 (거래가 없던 날은 제외)
+        bars = {k: [] for k in ("dates", "open", "high", "low", "close", "volume")}
+        for ts, o, h, l, c, v in zip(res["timestamp"], q["open"], q["high"], q["low"], q["close"], q["volume"]):
+            if o and h and l and c and v:
+                day = datetime.fromtimestamp(ts + off, timezone.utc).strftime("%Y-%m-%d")
+                for k, x in zip(bars, (day, o, max(h, o, c), min(l, o, c), c, v)):
+                    bars[k].append(x)
         return {
             "symbol": symbol,
             "name": res["meta"].get("longName") or res["meta"].get("shortName") or symbol,
@@ -73,6 +80,7 @@ def fetch(symbol):
             ],
             "closes": [c for _, c, _ in rows],
             "volumes": [v or 0 for _, _, v in rows],
+            "bars": bars,
         }
     except Exception as e:  # 네트워크 오류, 상장폐지 등
         print(f"  ! {symbol} 데이터 실패: {e}")
@@ -564,51 +572,120 @@ def spark_svg(closes):
             f'<polygon points="0,56 {pts} 240,56"/><polyline points="{pts}"/></svg>')
 
 
-def pick_card(rank, k, m):
+SETUP_INFO = {
+    # 이름, 설명, 그림(주가선, 보조선들)
+    "gap": ("갭 상승", "전날보다 10% 이상 높게 시작하고, 거래량이 평소의 3배 이상 터지면서 시가 위에서 마감",
+            "0,60 14,56 28,61 42,57 56,59 M 62,24 76,18 90,22 104,12 120,8", ["M56,59 L62,24"]),
+    "momentum": ("급등 후 돌파", "30% 이상 오른 뒤 10일간 좁게 쉬면서 저점을 높이다가 거래량과 함께 고점을 돌파",
+                 "0,66 16,58 30,36 42,22 52,32 62,24 72,31 82,23 92,28 104,14 120,6", ["M38,21 L98,21"]),
+    "triangle": ("삼각수렴 돌파", "고점은 낮아지고 저점은 높아지며 폭이 좁아지다가 윗선을 돌파",
+                 "0,52 12,14 28,60 44,22 60,53 74,29 86,46 98,30 108,18 120,8", ["M8,12 L104,35", "M24,63 L104,42"]),
+    "support": ("지지선 반전 캔들", "두 번 이상 버틴 가격대까지 내려온 뒤 망치형이나 상승 장악형 캔들이 나옴",
+                "0,16 16,36 28,58 42,34 54,30 68,58 82,38 94,42 106,58 120,40", ["M4,61 L118,61"]),
+    "resistance": ("저항선 돌파", "두 번 이상 막혔던 가격대를 평소 1.5배 이상의 거래량으로 넘어섬",
+                   "0,62 18,26 32,50 46,42 60,26 74,48 90,34 104,16 120,8", ["M6,23 L114,23"]),
+}
+RECENT_DAYS = 3    # 최근 며칠 안에 나온 신호를 보여줄지
+MAX_CARDS = 9
+with open(os.path.join(ROOT, "setup_stats.json"), encoding="utf-8") as _f:
+    SETUP_STATS = json.load(_f)  # backtest.py가 만든 10년 검증 결과
+
+
+def find_setups(raw):
+    """최근 거래일에 나온 기법 신호와, 최근에 끝난 거래 결과."""
+    P = {slug: setups.prepare(d["bars"]) for slug, d in raw.items() if len(d["bars"]["close"]) > setups.WARMUP + 5}
+    count = {}
+    for p in P.values():
+        for day in p["dates"]:
+            count[day] = count.get(day, 0) + 1
+    days = sorted(day for day, n in count.items() if n >= len(P) / 2)
+    live, closed = [], []
+    for slug, p in P.items():
+        last = len(p["close"]) - 1
+        for name, (find, how) in setups.SETUPS.items():
+            for day in reversed(days[-RECENT_DAYS:]):
+                i = p["at"].get(day)
+                stop = find(p, i) if i is not None else None
+                if stop is None or stop >= p["close"][i] or 1 - stop / p["close"][i] > setups.MAX_RISK:
+                    continue
+                if i < last and not setups.simulate(p, i, stop, how) is None:
+                    continue  # 그새 손절·청산됐거나 거래 조건에 안 맞음
+                live.append({"slug": slug, "setup": name, "day": day, "close": p["close"][i], "stop": stop,
+                             "vol": p["volume"][i] / (p["v20"][i - 1] or 1)})
+                break
+            for i, e, x, buy, sell in setups.trades(p, name):
+                closed.append({"slug": slug, "setup": name, "in": p["dates"][e], "out": p["dates"][x],
+                               "buy": buy, "sell": sell, "ret": (sell / buy - 1) * 100})
+    order = list(SETUP_INFO)
+    live.sort(key=lambda k: k["day"], reverse=True)
+    live.sort(key=lambda k: order.index(k["setup"]))
+    closed.sort(key=lambda k: (k["out"], k["slug"], k["setup"]), reverse=True)
+    return {"day": days[-1], "live": live, "closed": closed[:10]}
+
+
+def choose_cards(live):
+    """기법별로 돌아가며 한 종목씩 골라, 흔한 기법이 화면을 다 차지하지 않게 합니다."""
+    groups = {n: [k for k in live if k["setup"] == n] for n in SETUP_INFO}
+    out, used = [], set()
+    while any(groups.values()) and len(out) < MAX_CARDS:
+        for g in groups.values():
+            while g:
+                k = g.pop(0)
+                if k["slug"] not in used:
+                    used.add(k["slug"])
+                    out.append(k)
+                    break
+    return out[:MAX_CARDS]
+
+
+def setup_card(k, m):
     mk, s = m["mk"], m["by_slug"][k["slug"]]
+    st = SETUP_STATS[mk][k["setup"]]
     main_nm, sub_nm = (s["slug"], s["name"]) if mk == "us" else (s["name"], s["slug"])
-    chips = "".join(f"<li>{esc(w)}</li>" for w in k["why"])
     return f"""<a class="pickcard" href="{mk}/{esc(s['slug'])}.html">
-  <div class="pc-top"><span class="rank">{rank}</span><div class="pc-name"><b>{esc(main_nm)}</b><small>{esc(sub_nm)}</small></div>
-  <div class="pc-score" title="포착 점수 (100점 만점)"><b>{k['score']}</b><small>점</small></div></div>
+  <div class="pc-top"><div class="pc-name"><b>{esc(main_nm)}</b><small>{esc(sub_nm)}</small></div>
+  <span class="tag{' ok' if st['pass'] else ''}">{SETUP_INFO[k['setup']][0]}</span></div>
   {spark_svg(s['series']['close'])}
   <div class="pc-price"><b>{fmt_price(s['price'], mk)}</b>{fmt_pct(s['chg1d'])}</div>
-  <ul class="chips">{chips}</ul>
+  <dl class="facts"><div><dt>신호일</dt><dd>{k['day'][5:].replace('-', '/')}</dd></div>
+  <div><dt>거래량</dt><dd>평소의 {k['vol']:.1f}배</dd></div>
+  <div><dt>규칙상 손절선</dt><dd>{fmt_price(k['stop'], mk)}</dd></div>
+  <div><dt>이 기법의 10년 승률</dt><dd>{st['win']:.0f}%</dd></div></dl>
 </a>"""
 
 
-def proof_block(m):
-    """과거 검증 결과. 좋든 나쁘든 계산된 그대로 보여줍니다."""
-    cards = []
-    for h, label in ((5, "5거래일 뒤"), (20, "20거래일 뒤")):
-        st = m["sig"]["stats"].get(h)
-        if not st:
-            continue
-        diff = st["avg"] - st["base"]
-        verdict = "전체 평균보다 높았습니다" if diff > 0.05 else "전체 평균보다 낮았습니다" if diff < -0.05 else "전체 평균과 비슷했습니다"
-        cards.append(f"""<div class="proof">
-  <h3>{label}</h3>
-  <dl><div><dt>포착 종목 평균</dt><dd>{fmt_pct(st['avg'])}</dd></div>
-  <div><dt>전체 종목 평균</dt><dd>{fmt_pct(st['base'])}</dd></div>
-  <div><dt>오른 비율</dt><dd>{st['win']:.0f}%</dd></div></dl>
-  <p>{verdict} <b>({diff:+.2f}%p)</b></p>
-  <small>{st['from']} ~ {st['to']} · 포착 {st['n']:,}건</small>
-</div>""")
-    return f'<div class="proofs">{"".join(cards)}</div>'
+def record_table(m):
+    """기법별 성적표. 좋든 나쁘든 계산된 그대로 보여줍니다."""
+    def pp(v):
+        return "표본 부족" if v is None else f'<span class="{"up" if v > 0 else "down"}">{v:+.2f}%p</span>'
+    rows = "".join(
+        f'<tr><td><b>{SETUP_INFO[n][0]}</b></td><td class="r">{st["n"]:,}건</td><td class="r">{st["win"]:.0f}%</td>'
+        f'<td class="r">{fmt_pct(st["avg"])}</td><td class="r">{pp(st["old"])}</td><td class="r">{pp(st["new"])}</td>'
+        f'<td><span class="tag{" ok" if st["pass"] else ""}">{"기준 통과" if st["pass"] else "미통과"}</span></td></tr>'
+        for n in SETUP_INFO for st in [SETUP_STATS[m["mk"]][n]]
+    )
+    return ('<div class="tablewrap"><table class="full"><thead><tr><th>기법</th><th class="r">거래</th><th class="r">승률</th>'
+            '<th class="r">거래당 평균</th><th class="r">시장 대비 (~25.6월)</th><th class="r">시장 대비 (25.7월~)</th><th>판정</th></tr></thead>'
+            f'<tbody>{rows}</tbody></table></div>')
 
 
-def past_table(m):
+def closed_table(m):
     mk, rows = m["mk"], []
-    for k in m["sig"]["past"]:
+    for k in m["sig"]["closed"]:
         s = m["by_slug"][k["slug"]]
         nm = s["slug"] if mk == "us" else s["name"]
-        rows.append(f'<tr><td><a href="{mk}/{esc(s["slug"])}.html"><b>{esc(nm)}</b></a></td>'
-                    f'<td class="r">{k["score"]}점</td><td class="r">{fmt_price(k["entry"], mk)}</td>'
-                    f'<td class="r">{fmt_price(k["now"], mk)}</td><td class="r">{fmt_pct(k["ret"])}</td></tr>')
-    if not rows:
-        return '<p class="mute">5거래일 전에는 포착된 종목이 없었습니다.</p>'
-    return ('<div class="tablewrap"><table class="full"><thead><tr><th>종목</th><th class="r">점수</th><th class="r">포착일 종가</th>'
-            f'<th class="r">최근 가격</th><th class="r">수익률</th></tr></thead><tbody>{"".join(rows)}</tbody></table></div>')
+        rows.append(f'<tr><td><a href="{mk}/{esc(s["slug"])}.html"><b>{esc(nm)}</b></a></td><td>{SETUP_INFO[k["setup"]][0]}</td>'
+                    f'<td>{k["in"][5:].replace("-", "/")} → {k["out"][5:].replace("-", "/")}</td>'
+                    f'<td class="r">{fmt_price(k["buy"], mk)}</td><td class="r">{fmt_price(k["sell"], mk)}</td><td class="r">{fmt_pct(k["ret"])}</td></tr>')
+    return ('<div class="tablewrap"><table class="full"><thead><tr><th>종목</th><th>기법</th><th>기간</th><th class="r">매수</th>'
+            f'<th class="r">매도</th><th class="r">수익률</th></tr></thead><tbody>{"".join(rows)}</tbody></table></div>')
+
+
+def setup_figure(name):
+    _, _, pts, guides = SETUP_INFO[name]
+    line = " ".join(f'<polyline points="{seg.strip()}"/>' for seg in pts.split("M"))
+    return (f'<svg class="fig" viewBox="-2 0 124 72" aria-hidden="true">'
+            + "".join(f'<path d="{g}"/>' for g in guides) + line + "</svg>")
 
 
 def home_page(kr, us):
@@ -623,18 +700,21 @@ def home_page(kr, us):
         return "".join(f'<div data-mk="{m["mk"]}"{" hidden" if m is us else ""}>{render(m)}</div>' for m in markets)
 
     def picks(m):
-        cards = "".join(pick_card(n, k, m) for n, k in enumerate(m["sig"]["picks"], 1))
-        grid = f'<div class="picks">{cards}</div>' if cards else \
-            f'<p class="empty">오늘은 {signals.MIN_SCORE}점을 넘은 종목이 없습니다. 신호가 없는 날도 있습니다.</p>'
-        return (f'<p class="asof">{m["sig"]["day"]} 가격 기준 · {len(m["by_slug"])}개 종목 중 {len(m["sig"]["picks"])}개</p>{grid}'
+        cards = choose_cards(m["sig"]["live"])
+        n = len({k["slug"] for k in m["sig"]["live"]})
+        grid = f'<div class="picks">{"".join(setup_card(k, m) for k in cards)}</div>' if cards else \
+            '<p class="empty">최근 3거래일 동안 포착된 종목이 없습니다. 신호가 없는 날도 있습니다.</p>'
+        shown = f" (이 중 {len(cards)}개 표시)" if n > len(cards) else ""
+        return (f'<p class="asof">{m["sig"]["day"]} 가격 기준 · 최근 {RECENT_DAYS}거래일 신호 · {len(m["by_slug"])}개 종목 중 {n}개{shown}</p>{grid}'
                 f'<p class="more"><a href="{m["mk"]}/index.html">{"국내주식" if m["mk"] == "kr" else "미국주식"} 전체 보기 →</a></p>')
 
+    rules = "".join(f'<div>{setup_figure(n)}<h3>{v[0]}</h3><p>{v[1]}</p></div>' for n, v in SETUP_INFO.items())
     body = f"""
 <section class="banner"><div class="wrap">
   <div>
-    <h1>오늘 신호가 겹친 종목만<br>자동으로 포착합니다</h1>
-    <p>한국과 미국 {total}개 종목의 추세, MACD, RSI, 거래량을 매일 계산합니다. 여러 신호가 한꺼번에 나타난 종목을 골라 이유와 함께 보여드립니다.</p>
-    <div class="cta"><a class="btn" href="#picks">오늘의 포착 종목</a><a class="btn ghost" href="#proof">과거 검증 결과</a></div>
+    <h1>차트 패턴이 나온 종목을<br>매일 자동으로 포착합니다</h1>
+    <p>한국과 미국 {total}개 종목에서 돌파, 삼각수렴, 갭 상승, 지지선 반전을 찾습니다. 기법마다 10년 성적도 함께 공개합니다.</p>
+    <div class="cta"><a class="btn" href="#picks">오늘의 포착 종목</a><a class="btn ghost" href="#proof">기법별 10년 성적</a></div>
   </div>
   <div class="quotes">{quotes}</div>
 </div></section>
@@ -643,33 +723,29 @@ def home_page(kr, us):
   <div class="sechead"><h2>오늘의 포착 종목</h2>
   <div class="tabs"><button type="button" data-show="kr" aria-pressed="true">국내</button><button type="button" data-show="us" aria-pressed="false">미국</button></div></div>
   {both(picks)}
-  <p class="note">포착 점수는 상승 신호가 얼마나 겹쳤는지를 나타내며, 오를 확률이 아닙니다. 매수 추천도 아닙니다.</p>
+  <p class="note">정해진 규칙에 맞는 차트 모양을 찾은 결과이며 매수 추천이 아닙니다. 손절선은 과거 검증에 쓴 규칙상의 가격입니다.</p>
 </section>
 {ad_slot("kr")}
 <section id="proof">
-  <div class="sechead"><h2>이 규칙, 과거에는 어땠을까?</h2></div>
-  <p class="lead">같은 규칙을 지난 거래일마다 적용해, 포착일 종가에 샀다고 가정한 결과입니다. 좋은 결과만 고르지 않고 그대로 공개합니다.</p>
-  {both(proof_block)}
-  <p class="note">실제 거래 기록이 아니라 과거 데이터로 계산한 시뮬레이션이며, 수수료와 세금은 빠져 있습니다. 현재 추적 중인 종목만으로 계산해 실제와 차이가 날 수 있습니다.</p>
+  <div class="sechead"><h2>이 기법들, 정말 통했을까?</h2></div>
+  <p class="lead">약 10년 치 주가에 같은 규칙을 적용했습니다. 신호 다음 날 시가에 사고, 손절과 거래 비용까지 반영했습니다. 시장 대비는 같은 기간 추적 종목 전체를 똑같이 샀을 때와의 차이입니다.</p>
+  {both(record_table)}
+  <p class="note">기준 통과: 2025년 6월까지 시장 평균을 우연으로 보기 어려운 차이로 이겼고, 그 이후에도 평균보다 높았던 기법입니다. 10가지 조합을 시험했기 때문에 통과한 기법도 운이 섞였을 수 있습니다. 지금 잘 알려진 종목만으로 계산해 실제보다 좋게 나왔을 가능성이 있고, 과거 성적은 미래 수익을 보장하지 않습니다.</p>
 </section>
 <section>
-  <div class="sechead"><h2>5거래일 전 포착 종목의 지금</h2></div>
-  {both(lambda m: f'<p class="asof">{m["sig"]["past_day"]} 포착</p>' + past_table(m))}
+  <div class="sechead"><h2>최근에 끝난 거래</h2></div>
+  <p class="lead">규칙대로 사고팔았다고 가정한 가상 거래입니다. 고르지 않고 가장 최근에 끝난 순서로 보여줍니다. 비용은 빼기 전입니다.</p>
+  {both(closed_table)}
 </section>
 <section>
-  <div class="sechead"><h2>점수는 이렇게 계산합니다</h2></div>
-  <div class="rules">
-    <div><b>30점</b><h3>추세</h3><p>주가가 20일선 위에 있고, 20일선이 50일선 위에 있을 때</p></div>
-    <div><b>30점</b><h3>MACD</h3><p>최근 5거래일 안에 골든크로스가 나왔을 때</p></div>
-    <div><b>20점</b><h3>RSI</h3><p>과열되지 않은 50~65 구간에 있을 때</p></div>
-    <div><b>20점</b><h3>거래량</h3><p>오른 날 거래량이 20일 평균의 1.5배 이상일 때</p></div>
-  </div>
-  <p class="note">조건을 일부만 채우면 절반을 줍니다. {signals.MIN_SCORE}점 이상인 종목을 시장별로 최대 {signals.TOP_N}개까지 보여줍니다.</p>
+  <div class="sechead"><h2>이런 모양을 찾습니다</h2></div>
+  <div class="rules">{rules}</div>
+  <p class="note">돌파와 갭 상승은 종가가 20일선 아래로 내려가면 팔고, 지지선 반전은 손실폭의 2배 이익이나 20거래일이 되면 팝니다. 모두 손절선에 닿으면 바로 팝니다.</p>
 </section>
 </div>
 """
-    return page(None, f"오늘의 포착 종목 | {SITE_NAME}",
-                f"국내·미국 {total}개 종목에서 추세, MACD, RSI, 거래량 신호가 겹친 종목을 매일 자동으로 포착하고 과거 검증 결과까지 공개합니다.",
+    return page(None, f"오늘의 차트 패턴 포착 종목 | {SITE_NAME}",
+                f"국내·미국 {total}개 종목에서 돌파, 삼각수렴, 갭 상승, 지지선 반전 캔들을 매일 자동으로 찾고 기법별 10년 검증 성적을 공개합니다.",
                 body, 0, "index.html", lang_mk="kr", cls="home")
 
 
@@ -689,9 +765,9 @@ organize the results into simple screens.</p>
       compared with its 9-day signal line. A crossover above the signal line is listed as a bullish crossover.</li>
   <li><b>Trend</b>: A stock is labeled as in an uptrend when its price is above its 20-day moving average,
       which is above its 50-day moving average, and the reverse for a downtrend.</li>
-  <li><b>Signal score (0-100)</b>: A fixed rule that adds points for trend (30), a recent MACD bullish crossover (30),
-      RSI between 50 and 65 (20) and above-average volume on an up day (20). It measures how many signals overlap.
-      It is not a probability of gains. The home page shows how the same rule performed on past data, including when it did worse than average.</li>
+  <li><b>Chart setups</b>: Fixed rules that look for momentum breakouts, opening gaps on heavy volume, triangle breakouts,
+      reversal candles at support and resistance breakouts. The home page shows how each rule performed over about 10 years
+      of past data, including the ones that did worse than the market average.</li>
 </ul>
 <h2>Important</h2>
 <p>All content is for informational and educational purposes only and is not financial advice.
@@ -786,7 +862,7 @@ def build_market(mk, ticker_list, index_list):
     for s in stocks:
         write(os.path.join(out, f"{s['slug']}.html"), stock_page(mk, s, lists))
     print(f"[{mk}] {len(stocks)}개 종목 페이지 생성")
-    return {"mk": mk, "by_slug": {s["slug"]: s for s in stocks}, "indexes": indexes, "sig": signals.run(raw)}
+    return {"mk": mk, "by_slug": {s["slug"]: s for s in stocks}, "indexes": indexes, "sig": find_setups(raw)}
 
 
 def main():
